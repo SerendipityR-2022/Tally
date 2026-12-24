@@ -552,9 +552,7 @@ public class RecordFragment extends Fragment {
         tvBudgetTitle.setText(date.equals(today) ? getString(R.string.record_budget_today)
                 : getString(R.string.record_budget_day, date.getMonthValue(), day));
         tvBudgetText.setText(getString(R.string.record_budget_amounts, usage, budget));
-        int progress = budget > 0 ? (int) Math.round(Math.max(0, Math.min(100, 100 * usage / budget)))
-                : (overBudget ? 100 : 0);
-        pbBudget.setProgress(progress);
+        pbBudget.setProgress(dailyBudgetPlan.progressOn(day));
         pbBudget.setProgressTintList(ColorStateList.valueOf(ContextCompat.getColor(requireContext(),
                 overBudget ? R.color.budget_progress_exceed : R.color.budget_progress_safe)));
         tvBudgetText.setTextColor(ContextCompat.getColor(requireContext(),

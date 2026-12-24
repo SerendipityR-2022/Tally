@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import androidx.annotation.Nullable;
 
 import com.example.budgetapp.BackupManager;
+import com.example.budgetapp.widget.WidgetUtils;
 
 import java.time.Instant;
 import java.time.YearMonth;
@@ -116,6 +117,7 @@ public final class MonthlyBudgetHistory {
 
     public static void changeSettings(Context context, Consumer<SharedPreferences.Editor> change) {
         changeSettings(context, YearMonth.now(), change);
+        WidgetUtils.updateBudgetWidget(context);
         BackupManager.triggerAutoUploadIfEnabled(context);
     }
 

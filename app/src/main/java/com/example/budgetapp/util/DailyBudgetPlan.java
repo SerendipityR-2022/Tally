@@ -9,7 +9,7 @@ import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.List;
 
-/** Spending and available budgets for the dates of one calendar month. */
+/** Budget usage is netted per local calendar day. Surplus income never carries over. */
 public final class DailyBudgetPlan {
     public static final String PREF_DYNAMIC = "dynamic_daily_budget";
 
@@ -39,18 +39,32 @@ public final class DailyBudgetPlan {
 
         long start = month.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
         long end = month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
+        long[] settled = new long[numDays];
+        long[] pending = new long[numDays];
         for (Transaction tx : transactions) {
-            if (tx.date >= start && tx.date < end && countsTowardsBudget(tx)) {
-                int day = Instant.ofEpochMilli(tx.date).atZone(zone).getDayOfMonth();
-                // Reserve known expenses once, regardless of when their status changes to settled.
-                knownByDay[day - 1] += tx.amount;
-                if (!tx.isSettled || day > elapsedDays) reserved[day - 1] += tx.amount;
-                if (tx.isSettled && (!dynamic || day <= elapsedDays)) spending[day - 1] += tx.amount;
+            if (tx.date < start || tx.date >= end || !countsTowardsBudget(tx)) continue;
+            int index = Instant.ofEpochMilli(tx.date).atZone(zone).getDayOfMonth() - 1;
+            long cents = Math.round(tx.amount * 100);
+            if (tx.type == 0) {
+                if (tx.isSettled) settled[index] += cents;
+                else pending[index] += cents;
+            } else if (index < elapsedDays) {
+                // Match the calendar balance. Future receipts and overtime estimates are not available cash.
+                settled[index] -= cents;
             }
         }
-        double knownExpenses = 0;
-        for (double dayExpense : knownByDay) knownExpenses += dayExpense;
-        remainingAfterKnownExpenses = monthlyBudget - knownExpenses;
+        long knownCents = 0;
+        for (int i = 0; i < numDays; i++) {
+            // Net only after reading the whole day, independent of entry order. A receipt can offset
+            // a pending bill on the same day once, even when the bill later becomes settled.
+            long used = Math.max(0L, settled[i]);
+            long known = Math.max(0L, settled[i] + pending[i]);
+            knownByDay[i] = known / 100.0;
+            spending[i] = dynamic && i >= elapsedDays ? 0 : used / 100.0;
+            reserved[i] = (i >= elapsedDays ? known : known - used) / 100.0;
+            knownCents += known;
+        }
+        remainingAfterKnownExpenses = monthlyBudget - knownCents / 100.0;
         int futureDays = numDays - elapsedDays;
         futureDailyBudget = futureDays > 0 ? Math.max(0, remainingAfterKnownExpenses) / futureDays : 0;
 
@@ -71,7 +85,8 @@ public final class DailyBudgetPlan {
     }
 
     public static boolean countsTowardsBudget(Transaction tx) {
-        return tx.type == 0 && !tx.excludeFromBudget && !"资产互转".equals(tx.category);
+        if (tx.excludeFromBudget || "资产互转".equals(tx.category)) return false;
+        return tx.type == 0 || (tx.type == 1 && tx.isSettled && !"加班".equals(tx.category));
     }
 
     public double knownExpenseOn(int day) { return knownByDay[day - 1]; }
@@ -90,6 +105,12 @@ public final class DailyBudgetPlan {
     public double remainingAfterKnownExpenses() { return remainingAfterKnownExpenses; }
 
     public double futureDailyBudget() { return futureDailyBudget; }
+
+    public int progressOn(int day) {
+        double limit = limitOn(day);
+        if (limit <= 0) return isOverBudget(day) ? 100 : 0;
+        return (int) Math.round(Math.min(100, 100 * usageOn(day) / limit));
+    }
 
     public boolean isOverBudget(int day) {
         // Use the same cent precision shown on the budget card.

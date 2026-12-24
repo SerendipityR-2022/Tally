@@ -23,6 +23,7 @@ import com.example.budgetapp.R;
 import com.example.budgetapp.util.CategoryManager;
 import com.example.budgetapp.util.DailyBudgetPlan;
 import com.example.budgetapp.util.MonthlyBudgetHistory;
+import com.example.budgetapp.widget.WidgetUtils;
 
 import java.time.YearMonth;
 import java.util.ArrayList;
@@ -101,6 +102,7 @@ public class BudgetManagementActivity extends AppCompatActivity {
         switchDynamicBudget.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean(DailyBudgetPlan.PREF_DYNAMIC, isChecked).apply();
             updateDailyHint();
+            WidgetUtils.updateBudgetWidget(this);
             BackupManager.triggerAutoUploadIfEnabled(this);
         });
 

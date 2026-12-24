@@ -295,8 +295,9 @@ public class BudgetFragment extends Fragment {
             if (limit > 0) {
                 double spent = 0;
                 for (Transaction t : transactions) {
-                    // 【修改点】：增加 !t.excludeFromBudget 判断
-                    if (DailyBudgetPlan.countsTowardsBudget(t) && t.date >= startOfMonth && t.date <= endOfMonth && cat.equals(t.category)) {
+                    // 分类卡片只统计原始支出，收入仅抵扣日预算和月总预算。
+                    if (t.type == 0 && DailyBudgetPlan.countsTowardsBudget(t)
+                            && t.date >= startOfMonth && t.date <= endOfMonth && cat.equals(t.category)) {
                         spent += t.amount;
                     }
                 }

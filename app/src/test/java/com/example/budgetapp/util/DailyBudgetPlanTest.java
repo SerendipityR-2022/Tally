@@ -16,6 +16,81 @@ public class DailyBudgetPlanTest {
     private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
     private static final double CENT_FRACTION = 0.00001;
 
+    @Test public void splitBillReceiptsReduceBudgetUsageRegardlessOfEntryOrder() {
+        Transaction dinner = expense(2, 200);
+        Transaction firstShare = income(2, 80);
+        Transaction secondShare = income(2, 80);
+        for (boolean dynamic : new boolean[]{false, true}) {
+            DailyBudgetPlan before = plan(dynamic, dinner);
+            assertTrue(before.isOverBudget(2));
+            DailyBudgetPlan after = plan(dynamic, secondShare, dinner, firstShare);
+            assertEquals(40, after.usageOn(2), CENT_FRACTION);
+            assertFalse(after.isOverBudget(2));
+            assertEquals(dynamic ? 77 : 80, after.progressOn(2));
+            assertEquals(before.limitOn(2), after.limitOn(2), CENT_FRACTION);
+            assertEquals(40, after.knownExpenseOn(2), CENT_FRACTION);
+            assertEquals(1460, after.remainingAfterKnownExpenses(), CENT_FRACTION);
+            assertEquals(dynamic ? 1460.0 / 28 : 50, after.limitOn(3), CENT_FRACTION);
+            assertEquals(1460.0 / 27, after.futureDailyBudget(), CENT_FRACTION);
+        }
+    }
+
+    @Test public void surplusIncomeNeverOffsetsAnotherDayOrIncreasesTheMonthlyBudget() {
+        Transaction salary = income(2, 5000);
+        salary.category = "薪资";
+        DailyBudgetPlan plan = plan(true, expense(1, 70), expense(2, 200), salary, income(3, 30));
+        assertEquals(70, plan.usageOn(1), CENT_FRACTION);
+        assertTrue(plan.isOverBudget(1));
+        assertEquals(0, plan.usageOn(2), 0);
+        assertEquals(0, plan.progressOn(2));
+        assertEquals(0, plan.knownExpenseOn(3), 0);
+        assertEquals(1430, plan.remainingAfterKnownExpenses(), CENT_FRACTION);
+        assertEquals(1430.0 / 28, plan.limitOn(3), CENT_FRACTION);
+    }
+
+    @Test public void onlyEligibleSettledReceiptsOffsetTheBudget() {
+        Transaction excluded = income(3, 100);
+        excluded.excludeFromBudget = true;
+        Transaction transfer = income(3, 100);
+        transfer.category = "资产互转";
+        Transaction transferType = income(3, 100);
+        transferType.type = 2;
+        Transaction overtime = income(3, 100);
+        overtime.category = "加班";
+        Transaction pending = income(3, 30);
+        pending.isSettled = false;
+        DailyBudgetPlan plan = plan(true, expense(3, 300), income(3, 240), excluded,
+                transfer, transferType, overtime, pending, expense(4, 100), income(4, 60));
+        assertEquals(60, plan.usageOn(3), CENT_FRACTION);
+        assertEquals(100, plan.reservedOn(4), CENT_FRACTION);
+        assertEquals(1340, plan.remainingAfterKnownExpenses(), CENT_FRACTION);
+        pending.isSettled = true;
+        assertEquals(30, plan(true, expense(3, 60), pending).usageOn(3), CENT_FRACTION);
+    }
+
+    @Test public void nettingKeepsCentsAndStopsAtTheLocalMidnightBoundary() {
+        Transaction lateReceipt = income(2, 0.1);
+        lateReceipt.date = midnight(APRIL.atDay(3)) - 1;
+        DailyBudgetPlan plan = plan(false, expense(2, 50.30), lateReceipt, income(2, 0.2), income(3, 50));
+        assertEquals(50, plan.usageOn(2), 0);
+        assertEquals(100, plan.progressOn(2));
+        assertFalse(plan.isOverBudget(2));
+        assertEquals(1450, plan.remainingAfterKnownExpenses(), 0);
+    }
+
+    @Test public void aReceiptOffsetsSettledAndReservedSpendingOnlyOnce() {
+        Transaction pending = pendingExpense(3, 70);
+        DailyBudgetPlan before = plan(true, expense(3, 30), income(3, 60), pending);
+        assertEquals(0, before.usageOn(3), 0);
+        assertEquals(40, before.reservedOn(3), 0);
+        assertEquals(1460, before.remainingAfterKnownExpenses(), CENT_FRACTION);
+        pending.isSettled = true;
+        DailyBudgetPlan after = plan(true, expense(3, 30), income(3, 60), pending);
+        assertEquals(40, after.usageOn(3), 0);
+        assertEquals(0, after.reservedOn(3), 0);
+        assertEquals(before.futureDailyBudget(), after.futureDailyBudget(), 0);
+    }
+
     @Test public void allocatingTheMonthlyBudgetUsesOnlySpendingBeforeEachHistoricalDay() {
         DailyBudgetPlan plan = plan(true, expense(1, 30), expense(2, 50));
         assertEquals(30.00, plan.spendingOn(1), CENT_FRACTION);
@@ -80,33 +155,30 @@ public class DailyBudgetPlanTest {
         excluded.excludeFromBudget = true;
         Transaction transfer = expense(28, 40);
         transfer.category = "资产互转";
-        Transaction income = expense(29, 100);
-        income.type = 1;
         java.util.List<Transaction> bills = Arrays.asList(expense(1, 50), expense(30, 30),
-                pendingExpense(30, 20), excluded, transfer, income);
+                pendingExpense(30, 20), excluded, transfer, income(29, 100), income(30, 20));
 
         DailyBudgetPlan closing = new DailyBudgetPlan(APRIL, APRIL.atEndOfMonth(), ZONE, 1500, true, bills);
         DailyBudgetPlan history = new DailyBudgetPlan(APRIL, APRIL.plusMonths(1).atDay(1), ZONE, 1500, false, bills);
-        assertEquals(1400, history.remainingAfterKnownExpenses(), CENT_FRACTION);
+        assertEquals(1420, history.remainingAfterKnownExpenses(), CENT_FRACTION);
         assertEquals(closing.remainingAfterKnownExpenses(), history.remainingAfterKnownExpenses(), 0);
-        assertEquals(50, history.knownExpenseOn(30), CENT_FRACTION);
+        assertEquals(30, history.knownExpenseOn(30), CENT_FRACTION);
         assertEquals(0, history.knownExpenseOn(25), CENT_FRACTION);
     }
 
-    @Test public void onlySettledBudgetExpensesInTheSelectedMonthCountAsHistoricalUsage() {
+    @Test public void onlySettledBudgetTransactionsInTheSelectedMonthCountAsHistoricalUsage() {
         Transaction excluded = expense(1, 90);
         excluded.excludeFromBudget = true;
         Transaction pending = expense(1, 60);
         pending.isSettled = false;
         Transaction transfer = expense(1, 40);
         transfer.category = "资产互转";
-        Transaction income = expense(1, 100);
-        income.type = 1;
+        Transaction income = income(1, 10);
         Transaction previousMonth = new Transaction(midnight(APRIL.atDay(1)) - 1, 0, "餐饮", 70);
 
         DailyBudgetPlan plan = plan(true, excluded, pending, transfer, income, previousMonth, expense(1, 30));
-        assertEquals(30.00, plan.spendingOn(1), CENT_FRACTION);
-        assertEquals(50.689655, plan.limitOn(2), CENT_FRACTION);
+        assertEquals(20.00, plan.spendingOn(1), CENT_FRACTION);
+        assertEquals(1480.0 / 29, plan.limitOn(2), CENT_FRACTION);
         assertFalse(plan.isOverBudget(1));
     }
 
@@ -157,6 +229,10 @@ public class DailyBudgetPlanTest {
 
     private static Transaction expense(int day, double amount) {
         return new Transaction(midnight(APRIL.atDay(day)), 0, "餐饮", amount);
+    }
+
+    private static Transaction income(int day, double amount) {
+        return new Transaction(midnight(APRIL.atDay(day)), 1, "收款", amount);
     }
 
     private static Transaction pendingExpense(int day, double amount) {

@@ -55,6 +55,13 @@
                                 android:textSize="16sp"
                                 android:textColor="@color/text_primary"
                                 android:textStyle="bold" />
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/settings_budget_daily_offset"
+                                android:textSize="12sp"
+                                android:textColor="@color/text_secondary"
+                                android:layout_marginTop="4dp" />
                         </LinearLayout>
                         <androidx.appcompat.widget.SwitchCompat
                             android:id="@+id/switch_budget"

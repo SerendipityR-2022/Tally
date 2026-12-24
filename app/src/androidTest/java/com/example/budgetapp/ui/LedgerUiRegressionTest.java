@@ -78,7 +78,7 @@ public class LedgerUiRegressionTest {
             DailyBudgetPlan.PREF_DYNAMIC, "monthly_budget", "budget_start_time", BUDGET_FIXTURE_OVERRIDE,
             "bill_card_replace_budget", DefaultPageActivity.KEY_BILL_CARD, CURRENT_BUDGET_OVERRIDE,
             "budget_history_recorded_through", "budget_history_month_" + YearMonth.now(),
-            PREVIOUS_BUDGET_SNAPSHOT, PREVIOUS_BUDGET_OVERRIDE};
+            PREVIOUS_BUDGET_SNAPSHOT, PREVIOUS_BUDGET_OVERRIDE, "budget_cat_餐饮", "last_budget_tab"};
     private final Map<String, Object> original = new HashMap<>();
     private SharedPreferences prefs;
 
@@ -225,6 +225,72 @@ public class LedgerUiRegressionTest {
         }
     }
 
+    @Test public void editingSplitBillIncomeRefreshesTheCardAndCalendar() {
+        prefs.edit().putInt("default_page", 0).putBoolean(DailyBudgetPlan.PREF_DYNAMIC, false)
+                .remove("budget_start_time").remove("budget_history_recorded_through")
+                .putFloat("monthly_budget", 0).remove(CURRENT_BUDGET_OVERRIDE)
+                .putFloat(BUDGET_FIXTURE_OVERRIDE, 3000).putBoolean("bill_card_replace_budget", false).commit();
+        TransactionDao dao = AppDatabase.getDatabase(InstrumentationRegistry.getInstrumentation().getTargetContext())
+                .transactionDao();
+        LocalDate date = BUDGET_FIXTURE_MONTH.atDay(2);
+        long time = date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        Transaction dinner = new Transaction(time, 0, "餐饮", 300);
+        Transaction receipt = new Transaction(time + 1000, 1, "收款", 240);
+        dinner.id = ThreadLocalRandom.current().nextInt(Integer.MIN_VALUE, -10);
+        receipt.id = ThreadLocalRandom.current().nextInt(Integer.MIN_VALUE, -10);
+        dao.insert(dinner);
+        try (ActivityScenario<MainActivity> main = ActivityScenario.launch(MainActivity.class)) {
+            pickRecordDate(main, date);
+            awaitBudgetAmount(main, 300, 100);
+            main.onActivity(activity -> assertTrue(isSecondDayOverBudget(activity)));
+            dao.insert(receipt);
+            awaitBudgetAmount(main, 60, 100);
+            assertBudgetProgress(main, 60, R.color.budget_progress_safe);
+            main.onActivity(activity -> assertFalse(isSecondDayOverBudget(activity)));
+            receipt.amount = 320;
+            dao.update(receipt);
+            awaitBudgetAmount(main, 0, 100);
+            assertBudgetProgress(main, 0, R.color.budget_progress_safe);
+            receipt.excludeFromBudget = true;
+            dao.update(receipt);
+            awaitBudgetAmount(main, 300, 100);
+            assertBudgetProgress(main, 100, R.color.budget_progress_exceed);
+        } finally {
+            dao.delete(receipt);
+            dao.delete(dinner);
+        }
+    }
+
+    @Test public void monthlyBudgetNetsReceiptsWhileCategoryCardsKeepGrossExpenses() {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        TransactionDao dao = AppDatabase.getDatabase(context).transactionDao();
+        ZoneId zone = ZoneId.systemDefault();
+        YearMonth month = YearMonth.now(zone);
+        long start = month.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
+        long end = month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
+        assumeTrue("Requires a clean test ledger", dao.getTransactionsByRange(start, end - 1).isEmpty());
+        prefs.edit().putInt("default_page", 0).putBoolean("is_detailed_budget_enabled", true)
+                .putFloat("budget_cat_餐饮", 1500).putInt("last_budget_tab", 0).commit();
+        double budget = MonthlyBudgetHistory.configuredAmount(context, month);
+        Transaction expense = new Transaction(start, 0, "餐饮", 300);
+        Transaction income = new Transaction(start + 1000, 1, "餐饮", 240);
+        expense.id = ThreadLocalRandom.current().nextInt(Integer.MIN_VALUE, -10);
+        income.id = ThreadLocalRandom.current().nextInt(Integer.MIN_VALUE, -10);
+        dao.insertAll(Arrays.asList(expense, income));
+        try (ActivityScenario<MainActivity> main = ActivityScenario.launch(MainActivity.class)) {
+            select(main, R.id.nav_budget);
+            awaitText(main, R.id.tv_total_surplus, String.format("+%.2f", budget - 60));
+            onView(androidx.test.espresso.matcher.ViewMatchers.withText(String.format("已用 %.2f / %.2f", 300.0, 1500.0)))
+                    .check(androidx.test.espresso.assertion.ViewAssertions.matches(
+                            androidx.test.espresso.matcher.ViewMatchers.isDisplayed()));
+            dao.delete(income);
+            awaitText(main, R.id.tv_total_surplus, String.format("+%.2f", budget - 300));
+        } finally {
+            dao.delete(income);
+            dao.delete(expense);
+        }
+    }
+
     @Test public void futureBudgetTracksReservationsAndUsesTheSameAllowanceOnBothPages() {
         LocalDate today = LocalDate.now();
         LocalDate tomorrow = today.plusDays(1);
@@ -232,25 +298,26 @@ public class LedgerUiRegressionTest {
         assumeTrue("This scenario needs a remaining day in the current month", month.equals(YearMonth.from(tomorrow)));
         ZoneId zone = ZoneId.systemDefault();
         long tomorrowStart = tomorrow.atStartOfDay(zone).toInstant().toEpochMilli();
-        long endOfTomorrow = tomorrow.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
         long firstDay = month.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
         long nextMonth = month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         TransactionDao dao = AppDatabase.getDatabase(context).transactionDao();
-        double existing = 0, existingTomorrow = 0;
+        List<Transaction> existingBills = dao.getTransactionsIncludingUnsettledSync(firstDay, nextMonth - 1);
+        Transaction spent = new Transaction(today.atStartOfDay(zone).toInstant().toEpochMilli(), 0, "餐饮", 20);
+        existingBills.add(spent);
+        DailyBudgetPlan baseline = new DailyBudgetPlan(month, today, zone, 0, true, existingBills);
+        double existing = -baseline.remainingAfterKnownExpenses();
+        double existingTomorrow = baseline.reservedOn(tomorrow.getDayOfMonth());
         Set<LocalDate> datesWithExpenses = new HashSet<>();
-        for (Transaction tx : dao.getTransactionsIncludingUnsettledSync(firstDay, nextMonth - 1)) {
+        for (Transaction tx : existingBills) {
             if (tx.type != 0 || tx.excludeFromBudget || "资产互转".equals(tx.category)) continue;
-            existing += tx.amount;
             datesWithExpenses.add(Instant.ofEpochMilli(tx.date).atZone(zone).toLocalDate());
-            if (tx.date >= tomorrowStart && tx.date < endOfTomorrow) existingTomorrow += tx.amount;
         }
         // Reserve 350 on one day and leave 230 to share, so that day exceeds its allowance.
-        float budget = (float) (existing + 600);
+        float budget = (float) (existing + 580);
         prefs.edit().putInt("default_page", 0).putBoolean(DailyBudgetPlan.PREF_DYNAMIC, true).remove("budget_start_time")
                 .putFloat(CURRENT_BUDGET_OVERRIDE, budget).putBoolean("bill_card_replace_budget", false).commit();
 
-        Transaction spent = new Transaction(today.atStartOfDay(zone).toInstant().toEpochMilli(), 0, "餐饮", 20);
         Transaction future = new Transaction(tomorrowStart, 0, "房屋", 270);
         Transaction pending = new Transaction(tomorrowStart, 0, "通讯", 80);
         pending.isSettled = false;
@@ -263,7 +330,7 @@ public class LedgerUiRegressionTest {
                 dao.insert(expense);
                 fixtures.add(expense);
             }
-            double allowance = (budget - existing - 370) / (today.lengthOfMonth() - today.getDayOfMonth());
+            double allowance = (budget - existing - 350) / (today.lengthOfMonth() - today.getDayOfMonth());
             try (ActivityScenario<MainActivity> main = ActivityScenario.launch(MainActivity.class)) {
                 pickRecordDate(main, tomorrow);
                 awaitBudgetAmount(main, existingTomorrow + 350, allowance);
@@ -305,10 +372,17 @@ public class LedgerUiRegressionTest {
         ZoneId zone = ZoneId.systemDefault();
         long start = closed.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
         long end = present.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
-        double existing = 0;
-        for (Transaction tx : dao.getTransactionsIncludingUnsettledSync(start, end - 1)) {
-            if (tx.type == 0 && !tx.excludeFromBudget && !"资产互转".equals(tx.category)) existing += tx.amount;
+        List<Transaction> existingBills = dao.getTransactionsIncludingUnsettledSync(start, end - 1);
+        double existing = -new DailyBudgetPlan(closed, LocalDate.now(zone), zone, 0, false, existingBills)
+                .remainingAfterKnownExpenses();
+        Set<LocalDate> incomeDays = new HashSet<>();
+        for (Transaction tx : existingBills) {
+            if (tx.type == 1) incomeDays.add(Instant.ofEpochMilli(tx.date).atZone(zone).toLocalDate());
         }
+        LocalDate fixtureDay = closed.atDay(1);
+        while (incomeDays.contains(fixtureDay)) fixtureDay = fixtureDay.plusDays(1);
+        assumeTrue("Needs a day without other receipts", YearMonth.from(fixtureDay).equals(closed));
+        long fixtureStart = fixtureDay.atStartOfDay(zone).toInstant().toEpochMilli();
 
         float effectiveBudget = (float) (existing + 1500);
         prefs.edit().putLong("budget_start_time", start).remove("budget_history_recorded_through")
@@ -317,13 +391,14 @@ public class LedgerUiRegressionTest {
                 .putFloat("monthly_budget", effectiveBudget).commit();
         MonthlyBudgetHistory.changeSettings(context, edit -> edit.putFloat("monthly_budget", effectiveBudget + 500));
 
-        Transaction actual = new Transaction(start + 1500, 0, "交通", 100);
-        Transaction excluded = new Transaction(start + 2500, 0, "购物", 50);
+        Transaction actual = new Transaction(fixtureStart + 1500, 0, "交通", 100);
+        Transaction receipt = new Transaction(fixtureStart + 2000, 1, "收款", 60);
+        Transaction excluded = new Transaction(fixtureStart + 2500, 0, "购物", 50);
         excluded.excludeFromBudget = true;
-        Transaction transfer = new Transaction(start + 3500, 0, "资产互转", 400);
+        Transaction transfer = new Transaction(fixtureStart + 3500, 0, "资产互转", 400);
         List<Transaction> fixtures = new ArrayList<>();
         try {
-            for (Transaction bill : Arrays.asList(actual, excluded, transfer)) {
+            for (Transaction bill : Arrays.asList(actual, receipt, excluded, transfer)) {
                 bill.id = ThreadLocalRandom.current().nextInt(Integer.MIN_VALUE, -10);
                 dao.insert(bill);
                 fixtures.add(bill);
@@ -331,11 +406,11 @@ public class LedgerUiRegressionTest {
             String monthLabel = context.getString(R.string.budget_history_month, closed.getYear(), closed.getMonthValue());
             try (ActivityScenario<BudgetHistoryActivity> history = ActivityScenario.launch(BudgetHistoryActivity.class)) {
                 assertHistoryRow(history, monthLabel, context.getString(R.string.budget_history_amount, effectiveBudget),
-                        String.format(Locale.getDefault(), "+ %.2f", effectiveBudget - existing - 100));
+                        String.format(Locale.getDefault(), "+ %.2f", effectiveBudget - existing - 40));
                 excluded.excludeFromBudget = false;
                 dao.update(excluded);
                 assertHistoryRow(history, monthLabel, context.getString(R.string.budget_history_amount, effectiveBudget),
-                        String.format(Locale.getDefault(), "+ %.2f", effectiveBudget - existing - 150));
+                        String.format(Locale.getDefault(), "+ %.2f", effectiveBudget - existing - 90));
             }
         } finally {
             for (Transaction bill : fixtures) dao.delete(bill);
